@@ -15,6 +15,8 @@ class Store:
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
+        # 多集合事务中每个模块对应的可写快照，rows() 命中时直接返回该对象
+        self.multi_active = ContextVar("workbench_multi_transaction", default=None)
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
@@ -38,12 +40,37 @@ class Store:
             token = self.active.set((db, module, records))
             try:
                 yield
+                # 迁移新增的集合不在种子数据内，使用 upsert 保证首次写入可落库
                 db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
+                    "INSERT INTO modules(name, records) VALUES(?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                    (module, json.dumps(records, ensure_ascii=False)),
                 )
             finally:
                 self.active.reset(token)
+
+    @contextmanager
+    def edit_many(self, *modules):
+        """单事务内同时写多个集合：首个集合作为活动快照，其余集合在提交时一并写回。"""
+        if not modules:
+            raise ValueError("edit_many 至少需要一个模块名")
+        primary = modules[0]
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            snapshots = {name: self.read(db, name) for name in modules}
+            active_token = self.active.set((db, primary, snapshots[primary]))
+            multi_token = self.multi_active.set(snapshots)
+            try:
+                yield
+                for name in modules:
+                    db.execute(
+                        "INSERT INTO modules(name, records) VALUES(?, ?) "
+                        "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                        (name, json.dumps(snapshots[name], ensure_ascii=False)),
+                    )
+            finally:
+                self.active.reset(active_token)
+                self.multi_active.reset(multi_token)
 
     @staticmethod
     def read(db, module):
@@ -56,6 +83,9 @@ class Store:
         return sorted(SEED_ROWS)
 
     def rows(self, module):
+        multi = self.multi_active.get()
+        if multi is not None and module in multi:
+            return multi[module]
         active = self.active.get()
         if active:
             db, current, records = active
